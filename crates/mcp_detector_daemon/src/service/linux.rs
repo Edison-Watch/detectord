@@ -71,6 +71,17 @@ fn systemd_user_available() -> bool {
     }
 }
 
+/// Quote a path as a single systemd `ExecStart` argument. systemd splits the
+/// command line on whitespace unless the token is quoted, so a binary path
+/// containing a space (e.g. the Linux run-path under a home dir with a space)
+/// would otherwise be parsed as multiple arguments and fail to start
+/// (`status=203/EXEC`). systemd accepts double-quote quoting with C-style
+/// escapes, so escape `\` and `"`, then wrap. Only `ExecStart` needs this;
+/// `StandardOutput=append:` / `Environment=` take the rest of the line verbatim.
+fn systemd_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 fn render_unit(binary: &Path, log: &Path, enforce: bool) -> String {
     // `enforce` selects the daemon's enforcing (quarantine + hooks) vs
     // report-only args, mirroring the macOS plist and Windows task.
@@ -83,7 +94,7 @@ fn render_unit(binary: &Path, log: &Path, enforce: bool) -> String {
     // into the same logs dir the file-appender uses, so a user service's output
     // is visible without journald. `append:` needs systemd v240+ (2018); its
     // parent dir is created at install time.
-    let bin = binary.display();
+    let bin = systemd_quote(&binary.display().to_string());
     let log = log.display();
     format!(
         "[Unit]\n\
@@ -234,14 +245,29 @@ mod tests {
             Path::new("/home/me/.config/edison-watch-detectord/logs/detectord.log"),
             true,
         );
-        assert!(e.contains("ExecStart=/usr/local/bin/edison-detectord daemon --enforce"));
+        // The binary is quoted as one systemd argument (see systemd_quote).
+        assert!(e.contains("ExecStart=\"/usr/local/bin/edison-detectord\" daemon --enforce"));
         assert!(e.contains("Restart=on-failure"));
         assert!(e.contains("WantedBy=default.target"));
         assert!(e.contains("[Service]"));
 
         let r = render_unit(Path::new("/bin/x"), Path::new("/tmp/x.log"), false);
-        assert!(r.contains("ExecStart=/bin/x daemon --no-hooks"));
+        assert!(r.contains("ExecStart=\"/bin/x\" daemon --no-hooks"));
         assert!(!r.contains("--enforce"));
+    }
+
+    #[test]
+    fn render_unit_quotes_binary_path_with_spaces() {
+        // A run-path under a home dir with a space must stay a single ExecStart
+        // argument, or systemd splits it and the daemon fails (status=203/EXEC).
+        let body = render_unit(
+            Path::new("/home/John Doe/.local/share/edison-watch/bin/edison-detectord"),
+            Path::new("/home/John Doe/.config/edison-watch-detectord/logs/detectord.log"),
+            true,
+        );
+        assert!(body.contains(
+            "ExecStart=\"/home/John Doe/.local/share/edison-watch/bin/edison-detectord\" daemon --enforce"
+        ));
     }
 
     #[test]
